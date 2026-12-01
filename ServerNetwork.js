@@ -1,4 +1,4 @@
-import { WebSocketServer } from "ws";
+import { WebSocketServer, WebSocket } from "ws";
 import HTTPSServer from "./HTTPSServer.js";
 
 const CLOSING = {
@@ -8,6 +8,17 @@ const CLOSING = {
 	INTERNAL_ERROR: 1011,
 }
 
+/**
+ * @typedef {Object} SystemCallbacks
+ * @property {( userUUID: string ) => void} onNewClient - client identified
+ * @property {( userUUID: string ) => void} onClose - client disconnected
+ * @property {( userUUID: string, message: string ) => void} onMessage - message from an identified client
+ */
+
+/**
+ * WebSocket server. A client identifies with a first message `{ UUID }`, then its messages are
+ * passed to onMessage with that UUID. A callback that throws is reported and never stops the server.
+ */
 export default class ServerNetwork {
 	#server;
 	#https;
@@ -15,103 +26,132 @@ export default class ServerNetwork {
 	#clients = new Map( ); /// UUID -> socket
 	#systemCallbacks;
 
-	constructor ( ) {
-		console.log(`ServerNetwork - constructor`);
-	}
+	/**
+	 * @param {{ port?: number, https?: boolean, httpsPort?: number, key?: string, cert?: string }} config
+	 * - port: WebSocket port without https ( default 3000 )
+	 * - https: serve wss through HTTPSServer ( httpsPort, key, cert, see HTTPSServer.js )
+	 */
+	start ( config = { } ) {
+		const { port = 3000, https = false } = config;
 
-	start ( config ) {
-		console.log(`ServerNetwork - start ${ config.port }`);
-
-		if ( config.https ) {
-			this.#https = HTTPSServer( );
-			this.#server = new WebSocketServer({ server: this.#https });
+		if ( https ) {
+			this.#https = HTTPSServer( config );
+			this.#server = new WebSocketServer( { server: this.#https } );
 		}
 		else {
-			this.#server = new WebSocketServer({ port: config.port });
+			this.#server = new WebSocketServer( { port } );
+			console.log( `ServerNetwork - listening on ${ port }` );
 		}
 
-		this.#server.on('connection', ( socket ) => {
-			this.#handleConnection( socket );
-			// console.log(this.#server)
-		});
-		process.on('SIGINT', ( ) => { this.#handleShutdown( ); })
-		process.on('SIGTERM', ( ) => { this.#handleShutdown( ); })
+		this.#server.on( "connection", ( socket ) => this.#handleConnection( socket ) );
+		this.#server.on( "error", ( error ) => console.error( `ServerNetwork - server error`, error ) );
+
+		process.on( "SIGINT", ( ) => this.#handleShutdown( ) );
+		process.on( "SIGTERM", ( ) => this.#handleShutdown( ) );
 	}
 
+	/** @param {WebSocket} socket */
 	#handleConnection ( socket ) {
-        console.log(`ServerNetwork - #handleConnection`);
-
-		socket.once( 'message', ( message ) => this.#handleIdentification( socket, message ) );
+		socket.on( "error", ( error ) => console.warn( `ServerNetwork - socket error`, error.message ) );
+		socket.once( "message", ( message ) => this.#handleIdentification( socket, message ) );
 	}
 
+	/**
+	 * @param {WebSocket} socket
+	 * @param {string} message - `{ UUID }`
+	 */
 	#handleIdentification ( socket, message ) {
-        console.log(`ServerNetwork - #handleIdentification`);
-
-		const data = JSON.parse( message );
-		console.log("identification message: ", data);
-
-		const { UUID } = data;
-		if ( UUID !== undefined ) {
-			console.log( "Client identifyied" );
-			this.#clients.set( UUID, socket );
-			this.#handleNewClient( UUID );
-			socket.on( "message", ( message ) => this.#handleMessage( UUID, message ) );
-			socket.on( "close", ( ) => this.#handleClose( UUID ) );
-		} else {
-			console.log( "Client failed to identify" );
-			socket.close( CLOSING.POLICY_VIOLATION, "Identification required { UUID }" );
+		let UUID;
+		try {
+			UUID = JSON.parse( message )?.UUID;
+		} catch ( error ) {
+			UUID = undefined;
 		}
+
+		if ( typeof UUID != "string" ) {
+			console.log( "ServerNetwork - client failed to identify" );
+			socket.close( CLOSING.POLICY_VIOLATION, "Identification required { UUID }" );
+			return;
+		}
+
+		/// same UUID reconnecting: the previous connection is closed first
+		if ( this.#clients.has( UUID ) ) {
+			const previous = this.#clients.get( UUID );
+			this.#handleClose( UUID, previous );
+			previous.close( CLOSING.POLICY_VIOLATION, "Replaced by a new connection" );
+		}
+
+		console.log( `ServerNetwork - client identified ${ UUID }` );
+		this.#clients.set( UUID, socket );
+		this.#callback( "onNewClient", UUID );
+		socket.on( "message", ( message ) => this.#callback( "onMessage", UUID, message.toString( ) ) );
+		socket.on( "close", ( ) => this.#handleClose( UUID, socket ) );
 	}
 
-	#handleMessage ( clientUUID, message ) {
-        // console.log(`ServerNetwork - #handleMessage ${ clientUUID }`);
+	/**
+	 * @param {string} clientUUID
+	 * @param {WebSocket} socket - ignored if the UUID now belongs to another connection
+	 */
+	#handleClose ( clientUUID, socket ) {
+		if ( this.#clients.get( clientUUID ) !== socket )
+			return;
 
-		this.#systemCallbacks?.onMessage( message );
-	}
-
-	#handleNewClient ( clientUUID ) {
-        console.log(`ServerNetwork - #handleNewClient ${ clientUUID }`);
-
-		this.#systemCallbacks?.onNewClient( clientUUID );
-	}
-
-	#handleClose( clientUUID ) {
-        console.log(`ServerNetwork - #handleClose ${ clientUUID }`);
+		console.log( `ServerNetwork - client closed ${ clientUUID }` );
 
 		this.#clients.delete( clientUUID );
-		this.#systemCallbacks?.onClose( clientUUID );
+		this.#callback( "onClose", clientUUID );
+	}
+
+	/**
+	 * @param {keyof SystemCallbacks} name
+	 * @param {...*} args
+	 */
+	#callback ( name, ...args ) {
+		try {
+			this.#systemCallbacks?.[ name ]?.( ...args );
+		} catch ( error ) {
+			console.error( `ServerNetwork - ${ name } failed`, error );
+		}
 	}
 
 	#handleShutdown ( ) {
-        // console.log(`ServerNetwork - #handleShutdown`);
-
-		this.#server.clients.forEach( ( client ) => {
+		this.#server?.clients.forEach( ( client ) => {
 			client.close( CLOSING.SHUTDOWN, "Server shutting down" );
 		} );
 
-		this.#https.close( );
-		this.#server.close( );
+		this.#https?.close( );
+		this.#server?.close( );
 	}
 
+	/**
+	 * Sends to a client, ignored if it is not connected.
+	 * @param {string} clientUUID
+	 * @param {string} message
+	 */
 	#send ( clientUUID, message ) {
-        // console.log( `ServerNetwork - #send ${ clientUUID }` );
-
 		const client = this.#clients.get( clientUUID );
+		if ( client?.readyState !== WebSocket.OPEN )
+			return;
+
 		client.send( message );
 	}
 
+	/**
+	 * @param {string[]} clientUUIDs
+	 * @param {string} message
+	 */
 	#broadcast ( clientUUIDs, message ) {
-        // console.log( `ServerNetwork - #broadcast ${ clientUUIDs }` );
-
 		for ( const clientUUID of clientUUIDs ) {
 			this.#send( clientUUID, message );
 		}
 	}
-	
+
+	/** @returns {( clientUUIDs: string[], message: string ) => void} */
 	get broadcast ( ) {
 		return this.#broadcast.bind( this );
 	}
 
+	/** @param {SystemCallbacks} callbacks */
 	setSystemCallbacks ( callbacks ) {
 		this.#systemCallbacks = callbacks;
 	}

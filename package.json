@@ -11,6 +11,6 @@
   "license": "ISC",
   "homepage": "https://github.com/paulviville/SyncModules_Server#readme",
   "dependencies": {
-    "ws": "^8.19.0"
+    "ws": "^8.23.1"
   }
 }

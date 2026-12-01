@@ -4,21 +4,27 @@ import ServerNetwork from "./ServerNetwork.js";
 const SCOPES = {
 	SYSTEM: "SYSTEM",
 	INSTANCE: "INSTANCE",
-	// MESSAGE: "MESSAGE",
 	MODULE: "MODULE",
 };
 
+/// sender UUID of server messages, and UUID of the default instance joined by the clients
+const SERVER_UUID = "00000000-0000-0000-0000-000000000000";
+const DEFAULT_INSTANCE_UUID = "00000000-0000-0000-0000-000000000000";
+
+/**
+ * Routes client messages `{ scope, senderUUID, payload }`:
+ * - SYSTEM payloads go to the InstancesRegistry,
+ * - MODULE payloads are applied to the sender's instance and forwarded to its other users.
+ * The sender is the identified connection; the senderUUID field of the message is ignored.
+ * Malformed messages are ignored with a warning.
+ */
 export default class ServerManager {
-	#UUID = "00000000-0000-0000-0000-000000000000"; // magic value for the server
-	
 	#serverNetwork = new ServerNetwork( );
 	#instancesRegistry = new InstancesRegistry( );
 	#users = new Set( ); /// UUID;
 	#broadcastFn;
 
 	constructor ( ) {
-		console.log(`ServerManager - constructor`);
-
 		this.#broadcastFn = this.#serverNetwork.broadcast;
 		this.#instancesRegistry.setOutputFn( ( clientUUIDs, payload ) => {
 			const message = this.#createMessage( SCOPES.SYSTEM, payload );
@@ -28,49 +34,37 @@ export default class ServerManager {
 		this.#instancesRegistry.setInstanceOutputFn( ( clientUUIDs, payload ) => {
 			const message = this.#createMessage( SCOPES.MODULE, payload );
 			this.#broadcastFn( clientUUIDs, message );
-			// console.log(clientUUIDs, message)
 		} );
 
 		this.#serverNetwork.setSystemCallbacks( {
-			onNewClient: ( userUUID ) => { 
+			onNewClient: ( userUUID ) => {
 				this.#users.add( userUUID );
 				this.#instancesRegistry.addUser( userUUID );
-			}, 
+			},
 			onClose: ( userUUID ) => {
-				// console.log("on close")
 				this.#users.delete( userUUID );
 				this.#instancesRegistry.removeUser( userUUID );
 			},
-			onMessage: ( message ) => {
-				const messageData = JSON.parse( message );
-				// console.log( `onMessage ${ messageData.scope }`, messageData );
-				// console.log(messageData)
-				const { scope, senderUUID, payload } = messageData;
-				// console.log( scope, senderUUID, payload)
-				/// REPLACE WITH ROUTING FUNCTIONS
-				switch ( scope ) {
-					case SCOPES.SYSTEM:
-						this.#instancesRegistry.input( payload );
-						break;
-					case SCOPES.MODULE:
-						// console.log(payload)
-						this.#onModuleMessage( senderUUID, payload );
-						break;
-				}
-				///
-			},
+			onMessage: ( userUUID, message ) => this.#onMessage( userUUID, message ),
 		} );
 
-		/// Debug
-		this.#instancesRegistry.addInstance( "00000000-0000-0000-0000-000000000000");
-		///
+		this.#instancesRegistry.addInstance( DEFAULT_INSTANCE_UUID );
 	}
 
-	start ( port, httpsServer ) {
-		this.#serverNetwork.start( port, httpsServer );
+	/**
+	 * @param {Object} config - see ServerNetwork.start
+	 */
+	start ( config ) {
+		this.#serverNetwork.start( config );
 	}
 
-	#createMessage ( scope, payload, senderUUID = this.#UUID ) {
+	/**
+	 * @param {string} scope
+	 * @param {Object} payload
+	 * @param {string} [senderUUID]
+	 * @returns {string}
+	 */
+	#createMessage ( scope, payload, senderUUID = SERVER_UUID ) {
 		const messageData = {
 			scope,
 			senderUUID,
@@ -80,29 +74,54 @@ export default class ServerManager {
 		return JSON.stringify( messageData );
 	}
 
-	#onModuleMessage ( senderUUID, payload ) {
-		// console.log(senderUUID, payload)
+	/**
+	 * @param {string} userUUID - identified sender
+	 * @param {string} message
+	 */
+	#onMessage ( userUUID, message ) {
+		let messageData;
+		try {
+			messageData = JSON.parse( message );
+		} catch ( error ) {
+			console.warn( `ServerManager - ${ userUUID } - message is not JSON, ignored` );
+			return;
+		}
 
-		const instance = this.#instancesRegistry.userInstance( senderUUID );
-		// console.log( `target instance ${ instance?.log() }`)
-		if ( instance !== undefined ) {
-			// console.log(`routing to instance ${ instance.UUID }`);
-			
-			instance.input( payload );
-			
-			/// transfer message to instance users
-			const message = this.#createMessage( SCOPES.MODULE, payload, senderUUID );
-			const targetUUIDs = instance.users.filter( userUUID => userUUID != senderUUID );
-			this.#broadcastFn( targetUUIDs, message );
+		const { scope, payload } = messageData ?? { };
+		if ( typeof payload != "object" || payload === null ) {
+			console.warn( `ServerManager - ${ userUUID } - message without payload, ignored` );
+			return;
+		}
+
+		switch ( scope ) {
+			case SCOPES.SYSTEM:
+				this.#instancesRegistry.input( payload, userUUID );
+				break;
+			case SCOPES.MODULE:
+				this.#onModuleMessage( userUUID, payload );
+				break;
+			default:
+				console.warn( `ServerManager - ${ userUUID } - unknown scope ${ scope }, ignored` );
 		}
 	}
 
-	// #onSystemMessage ( ) {
+	/**
+	 * @param {string} senderUUID
+	 * @param {Object} payload
+	 */
+	#onModuleMessage ( senderUUID, payload ) {
+		const instance = this.#instancesRegistry.userInstance( senderUUID );
+		if ( instance === undefined )
+			return;
 
-	// }
+		instance.input( payload );
+
+		/// transfer message to instance users
+		const message = this.#createMessage( SCOPES.MODULE, payload, senderUUID );
+		const targetUUIDs = instance.users.filter( userUUID => userUUID != senderUUID );
+		this.#broadcastFn( targetUUIDs, message );
+	}
 }
-
-
 
 /// MESSAGE : { SENDERUUID, SCOPE, PAYLOAD }
 /// PAYLOAD : { MODULEUUID, COMMAND, DATA }
